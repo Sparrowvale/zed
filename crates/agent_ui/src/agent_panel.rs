@@ -59,6 +59,10 @@ use crate::{
     Agent, AgentInitialContent, AgentThreadSource, ExternalSourcePrompt, NewExternalAgentThread,
     NewNativeAgentThreadFromSummary,
 };
+#[cfg(feature = "external_websocket_sync")]
+use external_websocket_sync_dep as external_websocket_sync;
+#[cfg(feature = "external_websocket_sync")]
+use tokio::sync::mpsc;
 use agent_settings::AgentSettings;
 use ai_onboarding::AgentPanelOnboarding;
 use anyhow::{Context as _, Result, anyhow};
@@ -1203,6 +1207,11 @@ pub struct AgentPanel {
 }
 
 impl AgentPanel {
+    #[cfg(feature = "external_websocket_sync")]
+    pub fn acp_history_store(&self) -> &Entity<ThreadStore> {
+        &self.thread_store
+    }
+
     fn serialize(&mut self, cx: &mut App) {
         let Some(workspace_id) = self.workspace_id else {
             return;
@@ -1366,6 +1375,13 @@ impl AgentPanel {
                 None
             };
 
+            #[cfg(feature = "external_websocket_sync")]
+            {
+                external_websocket_sync::wait_for_websocket_connected(
+                    std::time::Duration::from_secs(10),
+                ).await;
+            }
+
             let thread_to_restore = if has_open_project && terminal_to_restore.is_none() {
                 if let Some(info) = serialized_panel
                     .as_ref()
@@ -1479,6 +1495,14 @@ impl AgentPanel {
                             window,
                             cx,
                         );
+                    } else {
+                        #[cfg(feature = "external_websocket_sync")]
+                        {
+                            external_websocket_sync::send_agent_ready(
+                                "zed-agent".to_string(),
+                                None,
+                            );
+                        }
                     }
                     if let Some(new_draft_thread_id) = serialized_panel
                         .as_ref()
@@ -1537,6 +1561,169 @@ impl AgentPanel {
                 _ => {}
             })
         });
+
+        // Setup callback handler for auto-opening threads created by external systems
+        #[cfg(feature = "external_websocket_sync")]
+        {
+            let window = _window;
+            let (callback_tx, mut callback_rx) = mpsc::unbounded_channel::<external_websocket_sync::ThreadDisplayNotification>();
+            external_websocket_sync::init_thread_display_callback(callback_tx);
+
+            let workspace_weak = workspace.clone();
+
+            cx.spawn_in(window, async move |this, cx| {
+                while let Some(notification) = callback_rx.recv().await {
+                    let incoming_session_id = notification.helix_session_id.clone();
+                    let agent_name = notification.agent_name.clone();
+
+                    this.update_in(cx, |this, window, cx| {
+                        // Check if current view is already showing this exact thread entity.
+                        if let BaseView::AgentThread { conversation_view } = &this.base_view {
+                            if let Some(active_thread) = conversation_view.read(cx).active_thread() {
+                                if active_thread.read(cx).thread == notification.thread_entity {
+                                    // Already showing this thread with same entity, skip
+                                    let should_follow = active_thread.read(cx).should_be_following;
+                                    if should_follow {
+                                        if let Some(workspace) = this.workspace.upgrade() {
+                                            workspace.update(cx, |workspace, cx| {
+                                                workspace.follow(CollaboratorId::Agent, window, cx);
+                                            });
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+
+                        // Create view directly from existing thread entity.
+                        let connection_agent = match agent_name.as_deref() {
+                            Some("claude") => crate::Agent::Custom {
+                                id: AgentId(agent_servers::CLAUDE_AGENT_ID.into()),
+                            },
+                            _ => crate::Agent::NativeAgent,
+                        };
+
+                        this.selected_agent = connection_agent.clone();
+
+                        let server = connection_agent.server(this.fs.clone(), this.thread_store.clone());
+
+                        let conversation_view = cx.new(|cx| {
+                            ConversationView::from_existing_thread(
+                                notification.thread_entity.clone(),
+                                server,
+                                this.connection_store.clone(),
+                                connection_agent,
+                                this.workspace.clone(),
+                                this.project.clone(),
+                                Some(this.thread_store.clone()),
+                                window,
+                                cx,
+                            )
+                        });
+
+                        this.set_base_view(
+                            BaseView::AgentThread { conversation_view },
+                            true,
+                            window,
+                            cx,
+                        );
+
+                        OnboardingUpsell::set_dismissed(true, cx);
+
+                        // Activate following for externally-initiated threads.
+                        if let BaseView::AgentThread { conversation_view } = &this.base_view {
+                            if let Some(active_thread) = conversation_view.read(cx).active_thread() {
+                                let should_follow = active_thread.read(cx).should_be_following;
+                                if should_follow {
+                                    if let Some(workspace) = this.workspace.upgrade() {
+                                        workspace.update(cx, |workspace, cx| {
+                                            workspace.follow(CollaboratorId::Agent, window, cx);
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }).log_err();
+
+                    // Focus the panel AFTER setting the active view
+                    if let Some(workspace) = workspace_weak.upgrade() {
+                        let _ = workspace.update_in(cx, |workspace, window, cx| {
+                            workspace.focus_panel::<AgentPanel>(window, cx);
+                        });
+                    }
+                }
+
+                anyhow::Ok(())
+            })
+            .detach();
+
+            // Setup callback handler for UI state queries (E2E testing)
+            let (query_tx, mut query_rx) = mpsc::unbounded_channel::<external_websocket_sync::UiStateQueryRequest>();
+            external_websocket_sync::init_ui_state_query_callback(query_tx);
+
+            cx.spawn_in(window, async move |this, cx| {
+                while let Some(query) = query_rx.recv().await {
+                    let query_id = query.query_id.clone();
+                    this.update(cx, |this, cx| {
+                        let (active_view_str, thread_id, entry_count, active_model) = match &this.base_view {
+                            BaseView::AgentThread { conversation_view } => {
+                                if let Some(acp_thread_view) = conversation_view.read(cx).active_thread() {
+                                    let active_thread = acp_thread_view.read(cx);
+                                    let thread_entity = &active_thread.thread;
+                                    let thread = thread_entity.read(cx);
+                                    let model_id = active_thread.current_model_id(cx);
+                                    (
+                                        "agent_thread".to_string(),
+                                        Some(thread.session_id().to_string()),
+                                        thread.entries().len(),
+                                        model_id,
+                                    )
+                                } else {
+                                    ("agent_thread_loading".to_string(), None, 0, None)
+                                }
+                            }
+                            BaseView::Terminal { .. } => ("terminal".to_string(), None, 0, None),
+                            BaseView::Uninitialized => ("uninitialized".to_string(), None, 0, None),
+                        };
+
+                        let mcp_servers = {
+                            let context_server_store = this.project.read(cx).context_server_store();
+                            let store = context_server_store.read(cx);
+                            let mut servers = std::collections::HashMap::new();
+                            for server_id in store.server_ids() {
+                                if let Some(status) = store.status_for_server(server_id) {
+                                    let status_str = match status {
+                                        project::context_server_store::ContextServerStatus::Running => "running",
+                                        project::context_server_store::ContextServerStatus::Starting => "starting",
+                                        project::context_server_store::ContextServerStatus::Stopped => "stopped",
+                                        project::context_server_store::ContextServerStatus::Error(_) => "error",
+                                        project::context_server_store::ContextServerStatus::AuthRequired => "auth_required",
+                                        project::context_server_store::ContextServerStatus::Authenticating => "authenticating",
+                                        project::context_server_store::ContextServerStatus::ClientSecretRequired { .. } => "client_secret_required",
+                                    };
+                                    servers.insert(server_id.0.to_string(), status_str.to_string());
+                                }
+                            }
+                            servers
+                        };
+
+                        let _ = external_websocket_sync::send_websocket_event(
+                            external_websocket_sync::SyncEvent::UiStateResponse {
+                                query_id,
+                                active_view: active_view_str,
+                                thread_id,
+                                entry_count,
+                                mcp_servers,
+                                active_model,
+                            }
+                        );
+                    }).log_err();
+                }
+
+                anyhow::Ok(())
+            })
+            .detach();
+        }
 
         let connection_store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
         let _project_subscription =
@@ -4434,6 +4621,88 @@ impl AgentPanel {
             });
         }
 
+        // Entity-identity guard for external_websocket_sync: when the active
+        // CV's underlying `Entity<AcpThread>` has been replaced (e.g. by a
+        // `notify_thread_display` callback wrapping a live registered entity)
+        // but the CV still reports the same thread_id, the thread_id-based
+        // dedup below can miss it. This prevents `external_thread` issuing a
+        // duplicate `connection.load_session()`, splitting the panel from the
+        // entity the external system is subscribed to.
+        #[cfg(feature = "external_websocket_sync")]
+        if let Some(session_id) = ThreadMetadataStore::try_global(cx).and_then(|store| {
+            store
+                .read(cx)
+                .entry(thread_id)
+                .and_then(|entry| entry.session_id.clone())
+        }) {
+            if let Some(live) = external_websocket_sync::get_thread(&session_id.to_string())
+                .and_then(|w| w.upgrade())
+            {
+                let live_entity_id = live.entity_id();
+                let observes_live = |cv: &Entity<ConversationView>, cx: &App| -> bool {
+                    cv.read(cx)
+                        .active_thread()
+                        .is_some_and(|t| t.read(cx).thread.entity_id() == live_entity_id)
+                };
+
+                if let BaseView::AgentThread { conversation_view } = &self.base_view {
+                    if observes_live(conversation_view, cx) {
+                        self.clear_overlay_state();
+                        cx.emit(AgentPanelEvent::ActiveViewChanged);
+                        return;
+                    }
+                }
+
+                let retained_key = self
+                    .retained_threads
+                    .iter()
+                    .find(|(_, cv)| observes_live(cv, cx))
+                    .map(|(id, _)| *id);
+                if let Some(retained_thread_id) = retained_key {
+                    if let Some(conversation_view) =
+                        self.retained_threads.remove(&retained_thread_id)
+                    {
+                        self.set_base_view(
+                            BaseView::AgentThread { conversation_view },
+                            focus,
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                }
+
+                // Live entity exists but no view observes it. Wrap the existing
+                // entity so we don't issue a second `connection.load_session()`
+                // for a session that's already loaded.
+                let server = agent.server(self.fs.clone(), self.thread_store.clone());
+                let connection_store = self.connection_store.clone();
+                let workspace = self.workspace.clone();
+                let project = self.project.clone();
+                let thread_store = self.thread_store.clone();
+                let conversation_view = cx.new(|cx| {
+                    ConversationView::from_existing_thread(
+                        live,
+                        server,
+                        connection_store,
+                        agent.clone(),
+                        workspace,
+                        project,
+                        Some(thread_store),
+                        window,
+                        cx,
+                    )
+                });
+                self.set_base_view(
+                    BaseView::AgentThread { conversation_view },
+                    focus,
+                    window,
+                    cx,
+                );
+                return;
+            }
+        }
+
         // Check if the active view already holds this thread.
         if let BaseView::AgentThread { conversation_view } = &self.base_view {
             if conversation_view.read(cx).thread_id == thread_id {
@@ -5133,6 +5402,18 @@ impl Panel for AgentPanel {
 impl AgentPanel {
     fn ensure_thread_initialized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.base_view, BaseView::Uninitialized) {
+            // Under external_websocket_sync, suppress speculative initialization
+            // of any thread/terminal here. Auto-init fires every time the panel
+            // becomes active, and any path that calls connection.new_session()
+            // spawns an ACP child + its full MCP server tree that can contend with
+            // the user's real agent. Externally-originated conversations drive
+            // through the WebSocket path, so leaving the panel Uninitialized
+            // here is functionally fine.
+            #[cfg(feature = "external_websocket_sync")]
+            {
+                return;
+            }
+
             if self.pending_terminal_spawn.is_some() {
                 return;
             }
