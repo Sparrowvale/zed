@@ -1,0 +1,16 @@
+#!/bin/bash
+# Launch Zed with Forge WebSocket sync enabled
+# Usage: ./zed-forge [any normal zed flags, e.g. a file path]
+
+export ZED_EXTERNAL_SYNC_ENABLED=true
+export ZED_HELIX_URL="${ZED_HELIX_URL:-ws://localhost:8765}"
+
+FORGE_BIN="$HOME/Projects/zed-stock/target/release/zed"
+
+if [ ! -x "$FORGE_BIN" ]; then
+    echo "ERROR: Forge Zed binary not found at $FORGE_BIN"
+    echo "Build it first: cd ~/Projects/zed-stock && cargo build --package zed --features external_websocket_sync --release"
+    exit 1
+fi
+
+exec "$FORGE_BIN" "$@"
