@@ -42,6 +42,13 @@ impl ThreadId {
     pub fn to_key_string(&self) -> String {
         self.0.hyphenated().to_string()
     }
+
+    /// Parse a ThreadId from a string (hyphenated UUID format).
+    /// Used by external_websocket_sync to reconstruct ThreadId from wire protocol.
+    #[cfg(feature = "external_websocket_sync")]
+    pub fn from_str(s: &str) -> Self {
+        Self(uuid::Uuid::parse_str(s).unwrap_or_else(|_| uuid::Uuid::nil()))
+    }
 }
 
 impl Bind for ThreadId {
