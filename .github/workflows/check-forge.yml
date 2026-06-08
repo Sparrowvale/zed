@@ -1,0 +1,24 @@
+name: Check Forge Patches
+on:
+  push:
+    branches: [sparrowvale/forge]
+  pull_request:
+    branches: [sparrowvale/forge]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: true
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxcb1-dev libxkbcommon-dev libfontconfig1-dev
+      - name: Cargo check (with forge feature)
+        run: cargo check --package zed --features external_websocket_sync
+      - name: Cargo check (stock, no feature)
+        run: cargo check --package zed
