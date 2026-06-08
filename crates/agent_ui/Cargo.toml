@@ -13,6 +13,7 @@ path = "src/agent_ui.rs"
 doctest = false
 
 [features]
+external_websocket_sync = ["external_websocket_sync_dep", "project/external_websocket_sync"]
 test-support = [
     "acp_thread/test-support",
     "eval_utils",
@@ -115,6 +116,9 @@ workspace.workspace = true
 zed_actions.workspace = true
 image.workspace = true
 reqwest_client = { workspace = true, optional = true }
+time_format.workspace = true
+tokio.workspace = true
+external_websocket_sync_dep = { path = "../external_websocket_sync", optional = true, package = "external_websocket_sync" }
 
 [dev-dependencies]
 acp_thread = { workspace = true, features = ["test-support"] }

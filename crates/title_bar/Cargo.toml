@@ -14,7 +14,7 @@ doctest = false
 
 [features]
 default = []
-
+external_websocket_sync = ["dep:external_websocket_sync"]
 test-support = [
     "call/test-support",
     "client/test-support",
@@ -64,6 +64,7 @@ util.workspace = true
 workspace.workspace = true
 zed_actions.workspace = true
 arrayvec = "0.7.6"
+external_websocket_sync = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
