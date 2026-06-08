@@ -9992,6 +9992,11 @@ impl ThreadView {
     }
 
     fn render_multi_root_callout(&self, cx: &mut Context<Self>) -> Option<Callout> {
+        // When driven by external WebSocket sync, multi-root is normal — suppress
+        if cfg!(feature = "external_websocket_sync") {
+            return None;
+        }
+
         if self.multi_root_callout_dismissed {
             return None;
         }

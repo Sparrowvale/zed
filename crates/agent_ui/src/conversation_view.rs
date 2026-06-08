@@ -10,6 +10,8 @@ use agent::{
     NativeAgentServer, NativeAgentSessionList, NoModelConfiguredError, SharedThread, ThreadStore,
 };
 use agent_client_protocol::schema as acp;
+#[cfg(feature = "external_websocket_sync")]
+use external_websocket_sync_dep as external_websocket_sync;
 #[cfg(test)]
 use agent_servers::AgentServerDelegate;
 use agent_servers::{AgentServer, GEMINI_TERMINAL_AUTH_METHOD_ID};
@@ -789,6 +791,15 @@ impl ConversationView {
         }));
 
         cx.on_release(|this, cx| {
+            // Unregister thread from external WebSocket sync if enabled
+            #[cfg(feature = "external_websocket_sync")]
+            {
+                if let Some(session_id) = this.root_session_id.as_ref() {
+                    let session_id_str = session_id.to_string();
+                    external_websocket_sync::unregister_thread(&session_id_str);
+                }
+            }
+
             if let Some(connected) = this.as_connected() {
                 connected.close_all_sessions(cx).detach();
             }
@@ -836,6 +847,263 @@ impl ConversationView {
             code_span_resolver,
             _subscriptions: subscriptions,
             focus_handle: cx.focus_handle(),
+        }
+    }
+
+    /// Create a ConversationView wrapping an already-loaded AcpThread entity.
+    ///
+    /// Used by the external WebSocket sync handler to display a thread that was
+    /// created externally (not through the normal Agent Panel connection flow).
+    /// Instead of going through `new()` → `initial_state()` → `load_session_async`,
+    /// we wrap the existing entity directly.
+    #[cfg(feature = "external_websocket_sync")]
+    pub fn from_existing_thread(
+        thread: gpui::Entity<AcpThread>,
+        agent: Rc<dyn AgentServer>,
+        connection_store: Entity<super::agent_connection_store::AgentConnectionStore>,
+        connection_key: super::Agent,
+        workspace: WeakEntity<Workspace>,
+        project: Entity<Project>,
+        thread_store: Option<Entity<ThreadStore>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        #[cfg(feature = "external_websocket_sync")]
+        use external_websocket_sync_dep as external_websocket_sync;
+
+        let agent_server_store = project.read(cx).agent_server_store().clone();
+        let code_span_resolver = AgentCodeSpanResolver::new(&project.downgrade(), cx);
+        let subscriptions = vec![
+            cx.observe_global_in::<SettingsStore>(window, Self::agent_ui_font_size_changed),
+            cx.observe_global_in::<AgentUiFontSize>(window, Self::agent_ui_font_size_changed),
+            cx.observe_global_in::<AgentBufferFontSize>(window, Self::agent_ui_font_size_changed),
+            cx.subscribe_in(
+                &agent_server_store,
+                window,
+                Self::handle_agent_servers_updated,
+            ),
+        ];
+
+        cx.on_release(|this, cx| {
+            if let ServerState::Connected(connected) = &this.server_state {
+                if let Some(id) = &connected.active_id {
+                    let session_id_str = id.to_string();
+                    if let Some(active_view) = connected.active_view() {
+                        let thread_entity_id = active_view.read(cx).thread.entity_id();
+                        external_websocket_sync::unregister_thread_if_matches(
+                            &session_id_str,
+                            thread_entity_id,
+                        );
+                    } else {
+                        external_websocket_sync::unregister_thread(&session_id_str);
+                    }
+                }
+            }
+            for window in this.notifications.drain(..) {
+                window
+                    .update(cx, |_, window, _| {
+                        window.remove_window();
+                    })
+                    .ok();
+            }
+        })
+        .detach();
+
+        let agent_id = agent.agent_id();
+        let display_name: SharedString = agent_id.0.clone();
+
+        let session_capabilities = Arc::new(RwLock::new(SessionCapabilities::new(
+            thread.read(cx).prompt_capabilities(),
+            vec![],
+            vec![],
+        )));
+
+        let entry_view_state = cx.new(|_| {
+            EntryViewState::new(
+                workspace.clone(),
+                project.downgrade(),
+                thread_store.clone(),
+                session_capabilities.clone(),
+                agent_id.clone(),
+            )
+        });
+
+        let list_state = ListState::new(0, gpui::ListAlignment::Bottom, gpui::px(2048.0));
+
+        // Sync existing entries from the thread
+        let count = thread.read(cx).entries().len();
+        entry_view_state.update(cx, |view_state, cx| {
+            for ix in 0..count {
+                view_state.sync_entry(ix, &thread, window, cx);
+            }
+        });
+        list_state.splice_focusable(
+            0..0,
+            (0..count).map(|ix| entry_view_state.read(cx).entry(ix).and_then(|e| e.focus_handle(cx))),
+        );
+
+        let action_log = thread.read(cx).action_log().clone();
+
+        // Subscribe to thread events for UI updates.
+        // CRITICAL: The NativeAgentConnection bridge emits AcpThreadEvent from
+        // cx.spawn() without window context. GPUI's subscribe_in silently drops
+        // those events. We use a windowless cx.subscribe to catch ALL events,
+        // forward them through a channel, and process them in a cx.spawn_in task
+        // that has window context.
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let thread_for_sub = thread.clone();
+        let thread_sub = cx.subscribe(&thread_for_sub, move |_this, _thread, _event, _cx| {
+            let _ = event_tx.send(());
+        });
+
+        let thread_for_spawn = thread.downgrade();
+        let initial_entry_count = count;
+        cx.spawn_in(window, async move |this, cx| {
+            let mut synced_count = initial_entry_count;
+            while event_rx.recv().await.is_some() {
+                // Drain any additional queued events (batch)
+                while event_rx.try_recv().is_ok() {}
+
+                this.update_in(cx, |this, window, cx| {
+                    if let Some(thread) = thread_for_spawn.upgrade() {
+                        if let Some(active) = this.active_thread() {
+                            let total = thread.read(cx).entries().len();
+                            if total > synced_count {
+                                let entry_view_state = active.read(cx).entry_view_state.clone();
+                                let list_state = active.read(cx).list_state.clone();
+                                entry_view_state.update(cx, |view_state, cx| {
+                                    for ix in synced_count..total {
+                                        view_state.sync_entry(ix, &thread, window, cx);
+                                    }
+                                });
+                                list_state.splice_focusable(
+                                    synced_count..synced_count,
+                                    (synced_count..total).map(|ix| {
+                                        entry_view_state.read(cx).entry(ix).and_then(|e| e.focus_handle(cx))
+                                    }),
+                                );
+                                synced_count = total;
+                            }
+                        }
+                        cx.notify();
+                    }
+                }).ok();
+            }
+            anyhow::Ok(())
+        }).detach();
+
+        let thread_subscriptions = vec![
+            thread_sub,
+            cx.observe(&action_log, |_, _, cx| cx.notify()),
+        ];
+
+        let connection = thread.read(cx).connection().clone();
+        let session_id = thread.read(cx).session_id().clone();
+
+        let config_options_provider = connection.session_config_options(&session_id, cx);
+        let config_options_view;
+        let mode_selector;
+        let model_selector;
+        if let Some(config_options) = config_options_provider {
+            let fs = project.read(cx).fs().clone();
+            config_options_view = Some(cx.new(|cx| {
+                ConfigOptionsView::new(config_options, agent.clone(), fs, window, cx)
+            }));
+            model_selector = None;
+            mode_selector = None;
+        } else {
+            config_options_view = None;
+            model_selector = connection.model_selector(&session_id).map(|selector| {
+                cx.new(|cx| {
+                    ModelSelectorPopover::new(
+                        selector,
+                        PopoverMenuHandle::default(),
+                        cx.focus_handle(),
+                        window,
+                        cx,
+                    )
+                })
+            });
+            mode_selector = connection
+                .session_modes(&session_id, cx)
+                .map(|session_modes| {
+                    let fs = project.read(cx).fs().clone();
+                    cx.new(|_cx| ModeSelector::new(session_modes, agent.clone(), fs))
+                });
+        }
+
+        let weak = cx.weak_entity();
+        let agent_icon = agent.logo();
+        let conversation_entity = cx.new(|cx| {
+            let mut conv = Conversation::default();
+            conv.register_thread(thread.clone(), cx);
+            conv
+        });
+        let root_thread_id = ThreadId::new();
+        let current = cx.new(|cx| {
+            ThreadView::new(
+                root_thread_id,
+                thread.clone(),
+                conversation_entity.clone(),
+                weak,
+                agent_icon,
+                None, // agent_icon_from_external_svg
+                agent_id.clone(),
+                display_name,
+                workspace.clone(),
+                entry_view_state,
+                config_options_view,
+                mode_selector,
+                model_selector,
+                None, // profile_selector
+                list_state,
+                session_capabilities,
+                false, // resumed_without_history
+                project.downgrade(),
+                code_span_resolver.clone(),
+                thread_store.clone(),
+                None, // initial_content
+                thread_subscriptions,
+                window,
+                cx,
+            )
+        });
+
+        let id = thread.read(cx).session_id().clone();
+
+        // Register thread in THREAD_REGISTRY
+        {
+            let session_id_str = id.to_string();
+            external_websocket_sync::register_thread(session_id_str, thread);
+        }
+
+        Self {
+            agent,
+            connection_store,
+            connection_key,
+            agent_server_store,
+            workspace,
+            project,
+            thread_store,
+            thread_id: root_thread_id,
+            root_session_id: Some(id.clone()),
+            server_state: ServerState::Connected(ConnectedServerState {
+                connection,
+                auth_state: AuthState::Ok,
+                active_id: Some(id.clone()),
+                threads: HashMap::from_iter([(id, current)]),
+                conversation: conversation_entity,
+                _connection_entry_subscription: Subscription::new(|| {}),
+            }),
+            notifications: Vec::new(),
+            notification_subscriptions: HashMap::default(),
+            auth_task: None,
+            loading_status: None,
+            _subscriptions: subscriptions,
+            focus_handle: cx.focus_handle(),
+            last_theme_id: Some(cx.theme().id.clone()),
+            draft_prompt_persist_task: None,
+            code_span_resolver,
         }
     }
 
@@ -1041,6 +1309,15 @@ impl ConversationView {
                     Ok(thread) => {
                         let root_session_id = thread.read(cx).session_id().clone();
 
+                        // Register thread with external WebSocket sync if enabled
+                        // Must happen before new_thread_view consumes `thread`
+                        #[cfg(feature = "external_websocket_sync")]
+                        {
+                            let session_id_str = root_session_id.to_string();
+                            external_websocket_sync::register_thread(session_id_str.clone(), thread.clone());
+                            external_websocket_sync::ensure_thread_subscription(&thread, &session_id_str, cx);
+                        }
+
                         let conversation = cx.new(|cx| {
                             let mut conversation = Conversation::default();
                             conversation.register_thread(thread.clone(), cx);
@@ -1065,6 +1342,7 @@ impl ConversationView {
                         }
 
                         this.root_session_id = Some(root_session_id.clone());
+
                         this.set_server_state(
                             ServerState::Connected(ConnectedServerState {
                                 connection,
