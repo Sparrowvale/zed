@@ -12,6 +12,13 @@ default-run = "zed"
 workspace = true
 
 [features]
+external_websocket_sync = [
+    "agent_ui/external_websocket_sync",
+    "dep:external_websocket_sync",
+    "title_bar/external_websocket_sync",
+    "agent_servers/external_websocket_sync",
+    "project/external_websocket_sync",
+]
 tracy = ["ztracing/tracy"]
 # LEAK_BACKTRACE=1 cargo run --features zed/track-project-leak --profile release-fast
 track-project-leak = ["gpui/leak-detection"]
@@ -128,6 +135,8 @@ clock = { workspace = true, optional = true }
 acp_thread.workspace = true
 action_log = { workspace = true, optional = true }
 agent_servers = { workspace = true, optional = true }
+external_websocket_sync = { workspace = true, optional = true }
+tokio.workspace = true
 gpui_tokio.workspace = true
 rayon.workspace = true
 
