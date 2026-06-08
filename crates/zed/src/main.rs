@@ -85,8 +85,8 @@ use crate::zed::{CrashHandler, OpenRequestKind, eager_load_active_theme_and_icon
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-fn build_application() -> Application {
-    let platform = gpui_platform::current_platform(false);
+fn build_application(headless: bool) -> Application {
+    let platform = gpui_platform::current_platform(headless);
     if std::env::var("ZED_EXPERIMENTAL_A11Y").as_deref() == Ok("1") {
         Application::with_platform(platform)
     } else {
@@ -122,7 +122,7 @@ fn files_not_created_on_launch(errors: HashMap<io::ErrorKind, Vec<&Path>>) {
         .collect::<Vec<_>>().join("\n\n");
 
     eprintln!("{message}: {error_details}");
-    build_application()
+    build_application(false)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             if let Ok(window) = cx.open_window(gpui::WindowOptions::default(), |_, cx| {
@@ -336,7 +336,7 @@ fn main() {
     #[cfg(windows)]
     check_for_conpty_dll();
 
-    let app = build_application().with_assets(Assets);
+    let app = build_application(args.headless).with_assets(Assets);
 
     let app_db = db::AppDatabase::new();
     let system_id = app.background_executor().spawn(system_id());
@@ -354,6 +354,7 @@ fn main() {
 
     let failed_single_instance_check = if *zed_env_vars::ZED_STATELESS
         || *release_channel::RELEASE_CHANNEL == ReleaseChannel::Dev
+        || args.headless
     {
         false
     } else {
@@ -376,6 +377,18 @@ fn main() {
     if failed_single_instance_check {
         println!("zed is already running");
         return;
+    }
+
+    // Headless mode: initialize WebSocket sync and exit the normal UI path
+    #[cfg(feature = "external_websocket_sync")]
+    if args.headless {
+        log::warn!("--headless mode is not yet fully implemented. The WebSocket sync works in normal UI mode - just start Zed normally with ZED_EXTERNAL_SYNC_ENABLED=true.");
+        // TODO: Implement full headless initialization (requires project/workspace setup without display)
+    }
+    // Non-headless without the feature: no-op (headless arg is ignored)
+    #[cfg(not(feature = "external_websocket_sync"))]
+    if args.headless {
+        log::warn!("--headless requires building with --features external_websocket_sync");
     }
 
     let should_install_crash_handler = matches!(
@@ -1770,6 +1783,11 @@ fn stdout_is_a_pty() -> bool {
 #[derive(Parser, Debug)]
 #[command(name = "zed", disable_version_flag = true, max_term_width = 100)]
 struct Args {
+    /// Run Zed in headless mode (no windows, no display).
+    /// Used for external agent orchestration via WebSocket.
+    #[arg(long)]
+    headless: bool,
+
     /// A sequence of space-separated paths or urls that you want to open.
     ///
     /// Use `path:line:row` syntax to open a file at a specific location.
@@ -2097,4 +2115,16 @@ fn check_for_conpty_dll() {
     } else {
         log::warn!("Failed to load conpty.dll. Terminal will work with reduced functionality.");
     }
+}
+
+// Headless mode initialization placeholder.
+// Full implementation requires project/workspace setup without a display.
+// The WebSocket sync works in normal UI mode — start Zed with
+// ZED_EXTERNAL_SYNC_ENABLED=true and the bridge will connect.
+#[cfg(feature = "external_websocket_sync")]
+fn _initialize_headless_placeholder() {
+    // TODO: Implement headless init when needed
+    // Requires: Entity<Project>, Entity<ThreadStore>, Arc<dyn Fs> for setup_thread_handler
+    // The normal init path at ~line 659 constructs AppState with all these.
+    // Headless would need to do the same without opening windows.
 }
